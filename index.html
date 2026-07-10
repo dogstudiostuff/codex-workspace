@@ -508,34 +508,82 @@ StudioAPI.getCurrentSprite().say("Done!", 2);</code>
         .map((block) => ({ spriteId: project.selectedSpriteId, instructions: blockToInstructions(block.getNextBlock()) }));
     }
 
-    async function executeInstructions(instructions, runToken) {
-      const sprite = StudioAPI.getCurrentSprite();
-      for (const instruction of instructions) {
-        if (runToken.stopped) return;
-        switch (instruction.type) {
-          case "moveSteps": sprite.moveSteps(instruction.steps); break;
-          case "turnRight": sprite.turnRight(instruction.degrees); break;
-          case "turnLeft": sprite.turnLeft(instruction.degrees); break;
-          case "goTo": sprite.goTo(instruction.x, instruction.y); break;
-          case "say": await sprite.say(instruction.text, instruction.seconds, runToken); break;
-          case "show": sprite.show(); break;
-          case "hide": sprite.hide(); break;
-          case "wait": await waitSeconds(instruction.seconds, runToken); break;
-          case "repeat":
-            for (let i = 0; i < instruction.times && !runToken.stopped; i += 1) {
-              await executeInstructions(instruction.body, runToken);
-              await waitAnimationFrame(runToken);
+    function createRuntimeWorker() {
+      const workerSource = `
+        let stopped = false;
+
+        const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+        const nextFrame = () => delay(16);
+        const waitSeconds = (seconds) => delay(Math.max(0, Number(seconds) || 0) * 1000);
+
+        async function executeInstructions(instructions, spriteId) {
+          for (const instruction of instructions) {
+            if (stopped) return;
+
+            switch (instruction.type) {
+              case "moveSteps":
+              case "turnRight":
+              case "turnLeft":
+              case "goTo":
+              case "show":
+              case "hide":
+                postMessage({ type: "action", spriteId, instruction });
+                await nextFrame();
+                break;
+              case "say":
+                postMessage({ type: "action", spriteId, instruction });
+                await waitSeconds(instruction.seconds);
+                postMessage({ type: "action", spriteId, instruction: { type: "clearSpeech" } });
+                await nextFrame();
+                break;
+              case "wait":
+                await waitSeconds(instruction.seconds);
+                break;
+              case "repeat":
+                for (let i = 0; i < instruction.times && !stopped; i += 1) {
+                  await executeInstructions(instruction.body, spriteId);
+                  await nextFrame();
+                }
+                break;
             }
-            break;
+          }
         }
-      }
+
+        self.onmessage = async (event) => {
+          if (event.data.type === "stop") {
+            stopped = true;
+            close();
+            return;
+          }
+
+          if (event.data.type !== "run") return;
+
+          stopped = false;
+          postMessage({ type: "status", status: "Running" });
+          await Promise.all(event.data.scripts.map((script) => executeInstructions(script.instructions, script.spriteId)));
+          if (!stopped) postMessage({ type: "done" });
+        };
+      `;
+
+      return new Worker(URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" })));
     }
 
-    function waitAnimationFrame(runToken = { stopped: false }) {
-      if (runToken.stopped) return Promise.resolve();
-      return new Promise((resolve) => {
-        requestAnimationFrame(() => resolve());
-      });
+    function applyWorkerAction(spriteId, instruction) {
+      const sprite = StudioAPI.getSpriteById(spriteId);
+      if (!sprite) return;
+
+      StudioAPI.currentSpriteId = spriteId;
+
+      switch (instruction.type) {
+        case "moveSteps": sprite.moveSteps(instruction.steps); break;
+        case "turnRight": sprite.turnRight(instruction.degrees); break;
+        case "turnLeft": sprite.turnLeft(instruction.degrees); break;
+        case "goTo": sprite.goTo(instruction.x, instruction.y); break;
+        case "say": updateSprite(spriteId, { speech: instruction.text }); break;
+        case "clearSpeech": updateSprite(spriteId, { speech: "" }); break;
+        case "show": sprite.show(); break;
+        case "hide": sprite.hide(); break;
+      }
     }
 
     function waitSeconds(seconds, runToken = { stopped: false }) {
@@ -550,22 +598,38 @@ StudioAPI.getCurrentSprite().say("Done!", 2);</code>
       });
     }
 
-    async function runGreenFlag() {
+    function runGreenFlag() {
       stopAll();
-      const runToken = { stopped: false };
-      activeRun = runToken;
-      StudioAPI.currentSpriteId = project.selectedSpriteId;
-      runtimeStatus.textContent = "Running";
       const scripts = getGreenFlagScripts();
-      await Promise.all(scripts.map((script) => executeInstructions(script.instructions, runToken)));
-      if (activeRun === runToken) {
-        activeRun = null;
-        runtimeStatus.textContent = "Ready";
-      }
+      const worker = createRuntimeWorker();
+      activeRun = worker;
+      StudioAPI.currentSpriteId = project.selectedSpriteId;
+      runtimeStatus.textContent = "Starting";
+
+      worker.onmessage = (event) => {
+        if (event.data.type === "status") runtimeStatus.textContent = event.data.status;
+        if (event.data.type === "action") applyWorkerAction(event.data.spriteId, event.data.instruction);
+        if (event.data.type === "done" && activeRun === worker) {
+          activeRun = null;
+          runtimeStatus.textContent = "Ready";
+          worker.terminate();
+        }
+      };
+
+      worker.onerror = () => {
+        if (activeRun === worker) activeRun = null;
+        runtimeStatus.textContent = "Runtime error";
+        worker.terminate();
+      };
+
+      worker.postMessage({ type: "run", scripts });
     }
 
     function stopAll() {
-      if (activeRun) activeRun.stopped = true;
+      if (activeRun) {
+        activeRun.postMessage({ type: "stop" });
+        activeRun.terminate();
+      }
       activeRun = null;
       updateSprite(project.selectedSpriteId, { speech: "" });
       runtimeStatus.textContent = "Stopped";
